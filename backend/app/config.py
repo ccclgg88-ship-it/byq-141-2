@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     MAX_MESSAGES_PER_SESSION: int = 5000
     CSV_EXPORT_MAX_ROWS: int = 10000
 
-    SENSITIVE_WORDS: list = ["脏话", "违禁词", "违法", "违规"]
+    SENSITIVE_WORDS: list = ["脏话", "违禁词", "违法", "违规", "操", "妈的", "去死"]
 
     class Config:
         env_file = ".env"

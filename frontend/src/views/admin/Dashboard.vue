@@ -108,11 +108,7 @@
         <div class="message-table">
           <el-table :data="auditMessages" border stripe style="width: 100%">
             <el-table-column prop="message_id" label="消息ID" width="100" />
-            <el-table-column label="用户ID" width="100">
-              <template #default="{ row }">
-                {{ getUserIdByMessage(row.message_id) }}
-              </template>
-            </el-table-column>
+            <el-table-column prop="user_id" label="用户ID" width="100" />
             <el-table-column prop="processed_content" label="处理后内容" min-width="300">
               <template #default="{ row }">
                 <div class="content-preview">{{ row.processed_content }}</div>
@@ -279,7 +275,6 @@ const auditMessages = ref([])
 const totalMessages = ref(0)
 const showDiffDialog = ref(false)
 const diffData = ref(null)
-const messageUserMap = ref({})
 
 const personaRules = ref([])
 const showCreateRule = ref(false)
@@ -294,10 +289,6 @@ function formatTime(timeStr) {
   if (!timeStr) return '-'
   const date = new Date(timeStr)
   return date.toLocaleString('zh-CN')
-}
-
-function getUserIdByMessage(messageId) {
-  return messageUserMap.value[messageId] || '-'
 }
 
 async function loadStats() {
@@ -328,10 +319,6 @@ async function loadMessages() {
     const response = await adminApi.get('/admin/messages', { params })
     auditMessages.value = response.data.items
     totalMessages.value = response.data.total
-
-    auditMessages.value.forEach(item => {
-      messageUserMap.value[item.message_id] = item.user_id || '-'
-    })
   } catch (e) {
     console.error('加载消息列表失败', e)
   }

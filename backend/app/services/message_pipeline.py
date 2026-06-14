@@ -1,60 +1,94 @@
-import re
-from typing import Optional, Tuple
-from sqlalchemy.orm import Session
-from app.models import PersonaRule, Message, Conversation
-from app.config import settings
 import random
+from typing import Optional, Tuple, List, Any, Dict
+from dataclasses import dataclass, field
+from sqlalchemy.orm import Session
+from app.models import Message, Conversation, MessageAudit
+from app.config import settings
+from app.services.persona_rule_service import PersonaRuleService
 
 
-class PersonaRuleService:
-    @staticmethod
-    def get_production_rule(db: Session) -> Optional[PersonaRule]:
-        return db.query(PersonaRule).filter(PersonaRule.is_production == True).first()
+@dataclass
+class PipelineContext:
+    db: Session
+    user_id: int
+    conversation_id: int
+    user_content: str
+    client_msg_id: str
 
-    @staticmethod
-    def get_rule_by_version(db: Session, version: str) -> Optional[PersonaRule]:
-        return db.query(PersonaRule).filter(PersonaRule.version == version).first()
+    rule: Any = None
+    conversation: Any = None
+    existing_user_msg: Any = None
+    existing_assistant_msg: Any = None
+    user_message: Any = None
+    raw_response: str = ""
+    speech_before: str = ""
+    speech_after: str = ""
+    filtered_content: str = ""
+    sensitive_filtered: bool = False
+    assistant_message: Any = None
+    audit: Any = None
 
-    @staticmethod
-    def create_rule(db: Session, version: str, system_prompt: str,
-                    speech_pattern: str, description: str = None) -> PersonaRule:
-        rule = PersonaRule(
-            version=version,
-            system_prompt=system_prompt,
-            speech_pattern=speech_pattern,
-            description=description
+
+class PipelineStage:
+    def process(self, context: PipelineContext) -> PipelineContext:
+        raise NotImplementedError("Subclasses must implement process")
+
+
+class ValidationStage(PipelineStage):
+    def process(self, context: PipelineContext) -> PipelineContext:
+        context.rule = PersonaRuleService.get_production_rule(context.db)
+        if not context.rule:
+            raise ValueError("未找到生产环境的人设规则")
+
+        context.conversation = context.db.query(Conversation).filter(
+            Conversation.id == context.conversation_id,
+            Conversation.user_id == context.user_id
+        ).first()
+        if not context.conversation:
+            raise ValueError("会话不存在")
+
+        if context.conversation.is_archived:
+            raise ValueError("归档会话只读，无法发送消息")
+
+        if context.conversation.message_count >= settings.MAX_MESSAGES_PER_SESSION:
+            raise ValueError(
+                f"单会话消息上限为{settings.MAX_MESSAGES_PER_SESSION}条，请新建会话"
+            )
+
+        return context
+
+
+class IdempotencyCheckStage(PipelineStage):
+    def process(self, context: PipelineContext) -> PipelineContext:
+        existing_msg = context.db.query(Message).filter(
+            Message.client_msg_id == context.client_msg_id
+        ).first()
+        if existing_msg:
+            context.existing_user_msg = existing_msg
+            context.existing_assistant_msg = context.db.query(Message).filter(
+                Message.conversation_id == context.conversation_id,
+                Message.role == "assistant",
+                Message.id > existing_msg.id
+            ).order_by(Message.id.asc()).first()
+        return context
+
+
+class UserMessagePersistenceStage(PipelineStage):
+    def process(self, context: PipelineContext) -> PipelineContext:
+        context.user_message = Message(
+            conversation_id=context.conversation_id,
+            user_id=context.user_id,
+            role="user",
+            content=context.user_content,
+            client_msg_id=context.client_msg_id,
+            persona_rule_version=context.rule.version
         )
-        db.add(rule)
-        db.commit()
-        db.refresh(rule)
-        return rule
-
-    @staticmethod
-    def set_production_version(db: Session, version: str) -> Optional[PersonaRule]:
-        db.query(PersonaRule).update({"is_production": False})
-        rule = db.query(PersonaRule).filter(PersonaRule.version == version).first()
-        if rule:
-            rule.is_production = True
-            db.commit()
-            db.refresh(rule)
-        return rule
+        context.db.add(context.user_message)
+        context.db.flush()
+        return context
 
 
-class SensitiveFilterService:
-    SENSITIVE_WORDS = ["脏话", "违禁词", "违法", "违规", "操", "妈的", "去死"]
-
-    @classmethod
-    def filter(cls, text: str) -> Tuple[str, bool]:
-        filtered = text
-        has_sensitive = False
-        for word in cls.SENSITIVE_WORDS:
-            if word in filtered:
-                has_sensitive = True
-                filtered = filtered.replace(word, "*" * len(word))
-        return filtered, has_sensitive
-
-
-class LLMMockService:
+class LLMGenerationStage(PipelineStage):
     TEMPLATES = [
         "主人～{user_input}，人家好喜欢跟主人聊天呢～",
         "啊啦～主人说的是{user_input}吗？魅魔可是很懂主人的心思哦♡",
@@ -65,14 +99,21 @@ class LLMMockService:
         "主人～人家虽然是魅魔，但也很听主人话的哦～{user_input}，记住了♡",
     ]
 
-    @classmethod
-    def generate_response(cls, user_message: str, system_prompt: str) -> str:
-        template = random.choice(cls.TEMPLATES)
-        response = template.format(user_input=user_message[:50] if len(user_message) > 50 else user_message)
-        return response
+    def process(self, context: PipelineContext) -> PipelineContext:
+        template = random.choice(self.TEMPLATES)
+        user_input = context.user_content[:50] if len(context.user_content) > 50 else context.user_content
+        context.raw_response = template.format(user_input=user_input)
+        return context
 
 
-class SpeechPatternService:
+class SpeechPatternStage(PipelineStage):
+    def process(self, context: PipelineContext) -> PipelineContext:
+        context.speech_before = context.raw_response
+        context.speech_after = self.apply_speech_pattern(
+            context.raw_response, context.rule.speech_pattern
+        )
+        return context
+
     @staticmethod
     def apply_speech_pattern(text: str, speech_pattern: str) -> str:
         if not speech_pattern or not speech_pattern.strip():
@@ -112,95 +153,138 @@ class SpeechPatternService:
         return result
 
 
+class SensitiveFilterStage(PipelineStage):
+    def process(self, context: PipelineContext) -> PipelineContext:
+        context.filtered_content, context.sensitive_filtered = self.filter(
+            context.speech_after
+        )
+        return context
+
+    @classmethod
+    def filter(cls, text: str) -> Tuple[str, bool]:
+        filtered = text
+        has_sensitive = False
+        for word in settings.SENSITIVE_WORDS:
+            if word in filtered:
+                has_sensitive = True
+                filtered = filtered.replace(word, "*" * len(word))
+        return filtered, has_sensitive
+
+
+class AssistantMessagePersistenceStage(PipelineStage):
+    def process(self, context: PipelineContext) -> PipelineContext:
+        context.assistant_message = Message(
+            conversation_id=context.conversation_id,
+            user_id=context.user_id,
+            role="assistant",
+            content=context.filtered_content,
+            persona_rule_version=context.rule.version
+        )
+        context.db.add(context.assistant_message)
+        context.db.flush()
+        return context
+
+
+class AuditPersistenceStage(PipelineStage):
+    def process(self, context: PipelineContext) -> PipelineContext:
+        context.audit = MessageAudit(
+            message_id=context.assistant_message.id,
+            original_content=context.raw_response,
+            processed_content=context.filtered_content,
+            persona_rule_version=context.rule.version,
+            speech_pattern_before=context.speech_before,
+            speech_pattern_after=context.speech_after,
+            sensitive_filtered=context.sensitive_filtered
+        )
+        context.db.add(context.audit)
+
+        context.conversation.message_count += 2
+        return context
+
+
+class CommitStage(PipelineStage):
+    def process(self, context: PipelineContext) -> PipelineContext:
+        context.db.commit()
+        context.db.refresh(context.user_message)
+        context.db.refresh(context.assistant_message)
+        return context
+
+
+class MessagePipeline:
+    def __init__(self, stages: List[PipelineStage]):
+        self.stages = stages
+
+    def run(self, context: PipelineContext) -> PipelineContext:
+        for stage in self.stages:
+            context = stage.process(context)
+        return context
+
+
 class MessagePipelineService:
     def __init__(self, db: Session):
         self.db = db
 
     def process_message(self, user_id: int, conversation_id: int,
                         user_content: str, client_msg_id: str):
-        from app.models import MessageAudit
+        context = PipelineContext(
+            db=self.db,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            user_content=user_content,
+            client_msg_id=client_msg_id
+        )
 
-        rule = PersonaRuleService.get_production_rule(self.db)
-        if not rule:
-            raise ValueError("未找到生产环境的人设规则")
+        fast_path_stages = [
+            ValidationStage(),
+            IdempotencyCheckStage(),
+        ]
 
-        conversation = self.db.query(Conversation).filter(
-            Conversation.id == conversation_id,
-            Conversation.user_id == user_id
-        ).first()
-        if not conversation:
-            raise ValueError("会话不存在")
-
-        if conversation.is_archived:
-            raise ValueError("归档会话只读，无法发送消息")
-
-        if conversation.message_count >= settings.MAX_MESSAGES_PER_SESSION:
-            raise ValueError(f"单会话消息上限为{settings.MAX_MESSAGES_PER_SESSION}条，请新建会话")
-
-        existing_msg = self.db.query(Message).filter(
-            Message.client_msg_id == client_msg_id
-        ).first()
-        if existing_msg:
-            user_msg = existing_msg
-            assistant_msg = self.db.query(Message).filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "assistant",
-                Message.id > user_msg.id
-            ).order_by(Message.id.asc()).first()
-            return user_msg, assistant_msg
+        pipeline = MessagePipeline(fast_path_stages)
 
         try:
-            user_message = Message(
-                conversation_id=conversation_id,
-                user_id=user_id,
-                role="user",
-                content=user_content,
-                client_msg_id=client_msg_id,
-                persona_rule_version=rule.version
-            )
-            self.db.add(user_message)
-            self.db.flush()
+            context = pipeline.run(context)
 
-            raw_response = LLMMockService.generate_response(
-                user_content, rule.system_prompt
-            )
+            if context.existing_user_msg:
+                return context.existing_user_msg, context.existing_assistant_msg
 
-            speech_before = raw_response
-            speech_after = SpeechPatternService.apply_speech_pattern(
-                raw_response, rule.speech_pattern
-            )
+            full_pipeline_stages = [
+                UserMessagePersistenceStage(),
+                LLMGenerationStage(),
+                SpeechPatternStage(),
+                SensitiveFilterStage(),
+                AssistantMessagePersistenceStage(),
+                AuditPersistenceStage(),
+                CommitStage(),
+            ]
 
-            filtered_content, sensitive_filtered = SensitiveFilterService.filter(speech_after)
+            full_pipeline = MessagePipeline(full_pipeline_stages)
+            context = full_pipeline.run(context)
 
-            assistant_message = Message(
-                conversation_id=conversation_id,
-                user_id=user_id,
-                role="assistant",
-                content=filtered_content,
-                persona_rule_version=rule.version
-            )
-            self.db.add(assistant_message)
-            self.db.flush()
-
-            audit = MessageAudit(
-                message_id=assistant_message.id,
-                original_content=raw_response,
-                processed_content=filtered_content,
-                persona_rule_version=rule.version,
-                speech_pattern_before=speech_before,
-                speech_pattern_after=speech_after,
-                sensitive_filtered=sensitive_filtered
-            )
-            self.db.add(audit)
-
-            conversation.message_count += 2
-
-            self.db.commit()
-            self.db.refresh(user_message)
-            self.db.refresh(assistant_message)
-
-            return user_message, assistant_message
+            return context.user_message, context.assistant_message
 
         except Exception as e:
             self.db.rollback()
             raise e
+
+
+class SensitiveFilterService:
+    @classmethod
+    def filter(cls, text: str) -> Tuple[str, bool]:
+        return SensitiveFilterStage.filter(text)
+
+
+class SpeechPatternService:
+    @staticmethod
+    def apply_speech_pattern(text: str, speech_pattern: str) -> str:
+        return SpeechPatternStage.apply_speech_pattern(text, speech_pattern)
+
+
+class LLMMockService:
+    @classmethod
+    def generate_response(cls, user_message: str, system_prompt: str) -> str:
+        return LLMGenerationStage()._generate_response(user_message)
+
+    def _generate_response(self, user_message: str) -> str:
+        template = random.choice(LLMGenerationStage.TEMPLATES)
+        user_input = user_message[:50] if len(user_message) > 50 else user_message
+        return template.format(user_input=user_input)

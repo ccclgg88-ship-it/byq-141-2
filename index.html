@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>完美分切</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
+</head>
+<body>
+  <div id="app">
+    <div id="game-container">
+      <div id="hud">
+        <div id="score-display">得分: <span id="score">0</span></div>
+        <div id="level-display">关卡: <span id="level">1</span></div>
+        <div id="combo-display">连击: <span id="combo">0</span></div>
+      </div>
+      <canvas id="game-canvas"></canvas>
+      <div id="customer-panel">
+        <div id="current-customer"></div>
+        <div id="customer-queue"></div>
+      </div>
+      <div id="message-overlay" class="hidden"></div>
+    </div>
+    <div id="start-screen">
+      <h1>完美分切</h1>
+      <p>根据顾客需求，精准切割蛋糕！</p>
+      <button id="start-btn">开始游戏</button>
+      <div id="instructions">
+        <h3>玩法说明</h3>
+        <p>1. 顾客会提出切割比例需求</p>
+        <p>2. 在蛋糕上按住鼠标拖动画出切割线</p>
+        <p>3. 释放鼠标完成切割</p>
+        <p>4. 切割比例越精准，得分越高</p>
+        <p>5. 👑 VIP 顾客的容差更严格！</p>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

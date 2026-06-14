@@ -1,7 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import and_
 from typing import Optional
 from datetime import datetime
 import io
@@ -15,6 +14,8 @@ from app.schemas import (
 from app.models import Admin, MessageAudit, Message, User, Conversation, PersonaRule
 from app.security import verify_password, get_password_hash, create_access_token, get_current_admin
 from app.config import settings
+from app.services.audit_message_query import AuditMessageQuery
+from app.services.persona_rule_service import PersonaRuleService
 
 router = APIRouter(prefix="/admin", tags=["管理端"])
 
@@ -50,28 +51,13 @@ def audit_messages(
     current_admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
-    query = db.query(MessageAudit).join(Message, MessageAudit.message_id == Message.id)
-
-    if user_id:
-        query = query.filter(Message.user_id == user_id)
-
-    if keyword:
-        query = query.filter(
-            (MessageAudit.original_content.contains(keyword)) |
-            (MessageAudit.processed_content.contains(keyword))
-        )
-
-    if start_time:
-        query = query.filter(MessageAudit.created_at >= start_time)
-
-    if end_time:
-        query = query.filter(MessageAudit.created_at <= end_time)
-
-    total = query.count()
-    audits = query.order_by(MessageAudit.created_at.desc()) \
-        .offset((page - 1) * page_size) \
-        .limit(page_size) \
-        .all()
+    query = AuditMessageQuery(db).apply_filters(
+        user_id=user_id,
+        keyword=keyword,
+        start_time=start_time,
+        end_time=end_time
+    )
+    audits, total = query.get_paginated(page=page, page_size=page_size)
 
     return AuditMessageListResponse(
         items=audits,
@@ -109,31 +95,20 @@ def export_messages_csv(
     current_admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
-    query = db.query(MessageAudit).join(Message, MessageAudit.message_id == Message.id)
+    query = AuditMessageQuery(db).apply_filters(
+        user_id=user_id,
+        keyword=keyword,
+        start_time=start_time,
+        end_time=end_time
+    )
 
-    if user_id:
-        query = query.filter(Message.user_id == user_id)
-
-    if keyword:
-        query = query.filter(
-            (MessageAudit.original_content.contains(keyword)) |
-            (MessageAudit.processed_content.contains(keyword))
-        )
-
-    if start_time:
-        query = query.filter(MessageAudit.created_at >= start_time)
-
-    if end_time:
-        query = query.filter(MessageAudit.created_at <= end_time)
-
-    total = query.count()
-    if total > settings.CSV_EXPORT_MAX_ROWS:
+    try:
+        audits, total = query.get_all_for_export()
+    except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"导出数据超过上限{settings.CSV_EXPORT_MAX_ROWS}条，请缩小筛选范围"
+            detail=str(e)
         )
-
-    audits = query.order_by(MessageAudit.created_at.desc()).all()
 
     output = io.StringIO()
     writer = csv.writer(output)
@@ -143,10 +118,9 @@ def export_messages_csv(
     ])
 
     for audit in audits:
-        msg = db.query(Message).filter(Message.id == audit.message_id).first()
         writer.writerow([
             audit.message_id,
-            msg.user_id if msg else "",
+            audit.user_id or "",
             audit.original_content,
             audit.processed_content,
             audit.persona_rule_version or "",
@@ -187,7 +161,6 @@ def create_persona_rule(
             detail="该版本号已存在"
         )
 
-    from app.services.message_pipeline import PersonaRuleService
     new_rule = PersonaRuleService.create_rule(
         db, rule.version, rule.system_prompt, rule.speech_pattern, rule.description
     )
@@ -200,7 +173,6 @@ def set_production_rule(
     current_admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
-    from app.services.message_pipeline import PersonaRuleService
     rule = PersonaRuleService.set_production_version(db, version)
     if not rule:
         raise HTTPException(

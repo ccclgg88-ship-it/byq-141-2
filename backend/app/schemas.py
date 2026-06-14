@@ -129,6 +129,7 @@ class PersonaRuleResponse(PersonaRuleBase):
 
 class MessageDiffResponse(BaseModel):
     message_id: int
+    user_id: Optional[int] = None
     original_content: str
     processed_content: str
     speech_pattern_before: Optional[str]
